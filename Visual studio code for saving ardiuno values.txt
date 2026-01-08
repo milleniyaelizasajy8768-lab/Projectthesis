@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""
+Soil logger: reads JSON lines from Arduino and writes CSV + JSONL.
+- Files are saved NEXT TO THIS SCRIPT (not the terminal's folder)
+- Auto CSV header
+- Reconnects on cable glitches
+- Optional auto-port pick
+Usage examples:
+  python soil_logger.py --port COM3 --baud 9600
+  python soil_logger.py --auto --baud 9600 --csv logs/soil_log.csv
+"""
+import argparse, csv, json, os, sys, time
+from datetime import datetime, timezone
+from typing import Optional
+
+import serial
+import serial.tools.list_ports
+
+# ---------- Save beside this script ----------
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+def to_abs(p: str) -> str:
+    return p if os.path.isabs(p) else os.path.join(SCRIPT_DIR, p)
+
+# ---------- Port helpers ----------
+def pick_port_automatically() -> Optional[str]:
+    candidates = list(serial.tools.list_ports.comports())
+    if not candidates:
+        return None
+    preferred_keywords = ["arduino", "usbserial", "usbmodem", "wchusb", "ch340", "silabs", "cp210", "ftdi"]
+    scored = []
+    for p in candidates:
+        desc = f"{p.device} {p.description} {p.hwid}".lower()
+        score = sum(1 for kw in preferred_keywords if kw in desc)
+        scored.append((score, p.device))
+    scored.sort(reverse=True)
+    return scored[0][1] if scored else candidates[0].device
+
+# ---------- Data shaping ----------
+def flatten(doc: dict) -> dict:
+    return {
+        "pc_time_iso": datetime.now(timezone.utc).astimezone().isoformat(),
+        "device_id": doc.get("device_id"),
+        "ts_ms": doc.get("ts_ms"),
+        "pot1_temp_c": doc.get("pot1", {}).get("temp_c"),
+        "pot1_rtd": doc.get("pot1", {}).get("rtd"),
+        "pot1_moisture_raw": doc.get("pot1", {}).get("moisture_raw"),
+        "pot1_moisture_pct": doc.get("pot1", {}).get("moisture_pct"),
+        "pot2_temp_c": doc.get("pot2", {}).get("temp_c"),
+        "pot2_rtd": doc.get("pot2", {}).get("rtd"),
+        "pot2_moisture_raw": doc.get("pot2", {}).get("moisture_raw"),
+        "pot2_moisture_pct": doc.get("pot2", {}).get("moisture_pct"),
+    }
+
+def ensure_dir(path: str):
+    d = os.path.dirname(os.path.abspath(path))
+    if d and not os.path.exists(d):
+        os.makedirs(d, exist_ok=True)
+
+def open_csv(csv_path: str, fieldnames: list):
+    existed = os.path.exists(csv_path)
+    f = open(csv_path, "a", newline="", encoding="utf-8")
+    w = csv.DictWriter(f, fieldnames=fieldnames)
+    if not existed:
+        w.writeheader()
+        f.flush()
+    return f, w
+
+# ---------- Main ----------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", default="COM3", help="e.g. COM3 or /dev/ttyUSB0")
+    ap.add_argument("--auto", action="store_true", help="Try to auto-pick a serial port")
+    ap.add_argument("--baud", type=int, default=9600, help="Match your sketch Serial.begin(...)")
+    ap.add_argument("--csv",  default="soil_log.csv")
+    ap.add_argument("--jsonl", default="soil_log.jsonl")
+    ap.add_argument("--quiet", action="store_true", help="Don't print every row")
+    args = ap.parse_args()
+
+    if not args.port and not args.auto:
+        print("Please pass --port COMx (/dev/ttyXXX) or use --auto", file=sys.stderr)
+        sys.exit(2)
+
+    if args.auto:
+        port = pick_port_automatically()
+        if not port:
+            print("No serial ports found. Is the Arduino connected?", file=sys.stderr)
+            sys.exit(1)
+        print(f"[info] Auto-selected port: {port}")
+    else:
+        port = args.port
+
+    fieldnames = [
+        "pc_time_iso","device_id","ts_ms",
+        "pot1_temp_c","pot1_rtd","pot1_moisture_raw","pot1_moisture_pct",
+        "pot2_temp_c","pot2_rtd","pot2_moisture_raw","pot2_moisture_pct"
+    ]
+
+    # save beside script
+    csv_path   = to_abs(args.csv)
+    jsonl_path = to_abs(args.jsonl)
+    ensure_dir(csv_path); ensure_dir(jsonl_path)
+    csv_f, csv_w = open_csv(csv_path, fieldnames)
+    jsonl_f = open(jsonl_path, "a", encoding="utf-8")
+
+    print(f"[info] CSV  -> {os.path.abspath(csv_path)}")
+    print(f"[info] JSONL-> {os.path.abspath(jsonl_path)}")
+    print(f"[info] Opening {port} @ {args.baud}. Press Ctrl+C to stop.")
+
+    ser = None
+    def connect():
+        nonlocal ser
+        while True:
+            try:
+                ser = serial.Serial(port, args.baud, timeout=2)
+                time.sleep(1.0)  # let the board reset/settle
+                return
+            except Exception as e:
+                print(f"[warn] Can't open {port} ({e}). Retrying in 3s…")
+                time.sleep(3)
+
+    connect()
+    try:
+        while True:
+            try:
+                line = ser.readline().decode("utf-8", errors="ignore").strip()
+                if not line or line.startswith("System ready"):
+                    continue
+                try:
+                    doc = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # skip partial/garbled lines
+                flat = flatten(doc)
+                csv_w.writerow(flat); csv_f.flush()
+                jsonl_f.write(json.dumps(doc) + "\n"); jsonl_f.flush()
+                if not args.quiet:
+                    print(flat)
+            except serial.SerialException as e:
+                print(f"[warn] Serial error: {e}. Reconnecting…")
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+                time.sleep(1.0)
+                connect()
+    except KeyboardInterrupt:
+        print("\n[info] Stopping.")
+    finally:
+        try:
+            ser and ser.close()
+        except Exception:
+            pass
+        csv_f.close(); jsonl_f.close()
+
+if __name__ == "__main__":
+    main()

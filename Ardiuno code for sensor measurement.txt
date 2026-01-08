@@ -1,0 +1,135 @@
+#include <Wire.h>
+#include <Adafruit_MAX31865.h>
+
+/* ============================
+   PT100 (MAX31865) SETTINGS
+   ============================ */
+#define RNOMINAL 100.0          // PT100 nominal resistance at 0°C
+#define RREF     430.0          // Reference resistor on the MAX31865 board
+#define CALIBRATION_OFFSET 2950.0 // Used for ratio calc (from your code)
+
+// MAX31865 SPI (software SPI pins)
+#define CS1   10
+#define CS2    9
+#define MOSI  11
+#define MISO  12
+#define CLK   13
+
+Adafruit_MAX31865 sensor1(CS1, MOSI, MISO, CLK);
+Adafruit_MAX31865 sensor2(CS2, MOSI, MISO, CLK);
+
+/* ============================
+   SOIL MOISTURE (PCA9548A) SETTINGS
+   ============================ */
+#define PCA_ADDR      0x70   // PCA9548A I2C address (default)
+#define SENSOR_ADDR   0x20   // Your moisture sensor I2C address (fixed)
+#define REG_MOISTURE  0x00   // Moisture register
+
+// Calibration for moisture (adjust to your tests)
+#define DRY_VALUE 236
+#define WET_VALUE 720
+
+// PCA channel mapping
+#define MOIST_CH_POT1 0
+#define MOIST_CH_POT2 1
+
+/* ============================
+   PCA9548A HELPERS
+   ============================ */
+void pcaSelect(uint8_t channel) {
+  if (channel > 7) return;
+  Wire.beginTransmission(PCA_ADDR);
+  Wire.write(1 << channel);
+  Wire.endTransmission();
+}
+
+/* ============================
+   MOISTURE SENSOR READ
+   ============================ */
+uint16_t readRawMoisture() {
+  Wire.beginTransmission(SENSOR_ADDR);
+  Wire.write(REG_MOISTURE);
+  if (Wire.endTransmission(false) != 0) {
+    Serial.println("I2C write error");
+    return 0;
+  }
+
+  Wire.requestFrom(SENSOR_ADDR, (uint8_t)2);
+  if (Wire.available() == 2) {
+    uint8_t high = Wire.read();
+    uint8_t low  = Wire.read();
+    return (uint16_t)((high << 8) | low);
+  } else {
+    Serial.println("I2C read error");
+    return 0;
+  }
+}
+
+/* ============================
+   SETUP
+   ============================ */
+void setup() {
+  Wire.begin();
+  Serial.begin(9600);
+  Serial.println("Dual PT100 + Dual Soil Moisture (PCA9548A + MAX31865)");
+
+  // Init both MAX31865 in 2-wire mode
+  sensor1.begin(MAX31865_2WIRE);
+  sensor2.begin(MAX31865_2WIRE);
+}
+
+/* ============================
+   LOOP
+   ============================ */
+void loop() {
+  /* ---- Temperatures (PT100 via MAX31865) ---- */
+  // Pot 1
+  uint16_t rtd1 = sensor1.readRTD();
+  float temp1   = sensor1.temperature(RNOMINAL, RREF);
+  float ratio1  = rtd1 / CALIBRATION_OFFSET; // from your code
+  float R1      = RREF * ratio1;
+
+  // Pot 2
+  uint16_t rtd2 = sensor2.readRTD();
+  float temp2   = sensor2.temperature(RNOMINAL, RREF);
+  float ratio2  = rtd2 / CALIBRATION_OFFSET; // from your code
+  float R2      = RREF * ratio2;
+
+  /* ---- Moisture (via PCA9548A) ---- */
+  // Pot 1 moisture on Channel 0
+  pcaSelect(MOIST_CH_POT1);
+  uint16_t moistRaw1 = readRawMoisture();
+  int moistPct1 = map(moistRaw1, DRY_VALUE, WET_VALUE, 0, 100);
+  moistPct1 = constrain(moistPct1, 0, 100);
+
+  // Pot 2 moisture on Channel 1
+  pcaSelect(MOIST_CH_POT2);
+  uint16_t moistRaw2 = readRawMoisture();
+  int moistPct2 = map(moistRaw2, DRY_VALUE, WET_VALUE, 0, 100);
+  moistPct2 = constrain(moistPct2, 0, 100);
+
+  /* ---- Unified JSON Output ---- */
+  Serial.print("{");
+
+  Serial.print("\"pot1\":{");
+  Serial.print("\"temp_c\":");        Serial.print(temp1, 2);
+  Serial.print(",\"rtd\":");          Serial.print(rtd1);
+  Serial.print(",\"ratio\":");        Serial.print(ratio1, 4);
+  Serial.print(",\"resistance\":");   Serial.print(R1, 3);
+  Serial.print(",\"moisture_raw\":"); Serial.print(moistRaw1);
+  Serial.print(",\"moisture_pct\":"); Serial.print(moistPct1);
+  Serial.print("},");
+
+  Serial.print("\"pot2\":{");
+  Serial.print("\"temp_c\":");        Serial.print(temp2, 2);
+  Serial.print(",\"rtd\":");          Serial.print(rtd2);
+  Serial.print(",\"ratio\":");        Serial.print(ratio2, 4);
+  Serial.print(",\"resistance\":");   Serial.print(R2, 3);
+  Serial.print(",\"moisture_raw\":"); Serial.print(moistRaw2);
+  Serial.print(",\"moisture_pct\":"); Serial.print(moistPct2);
+  Serial.print("}");
+
+  Serial.println("}");
+
+  delay(10000); // 10 seconds between readings (adjust as needed)
+}
